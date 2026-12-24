@@ -1,7 +1,9 @@
 #  mcp-rag - Pipeline Tests
 
 import json
+import os
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -169,3 +171,68 @@ def test_validate_config_rejects_no_sources():
     }
     with pytest.raises(ConfigError, match="repos.*db_sources"):
         _validate_config(config)
+
+
+def _run_empty_embed(tmp_path, tmp_config, monkeypatch):
+    """Run cmd_embed with no chunks (no Ollama needed) over an existing live DB."""
+    import pipeline
+
+    monkeypatch.setattr(pipeline, "SCRIPT_DIR", tmp_path)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "chunks.jsonl").write_text("", encoding="utf-8")
+    db_path = tmp_path / "data" / "test.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE old_marker (x)")
+    conn.commit()
+    conn.close()
+    return db_path, lambda: pipeline.cmd_embed(tmp_config)
+
+
+def _tables(db_path):
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+
+
+def test_rebuild_replaces_live_db_without_unlinking_it(tmp_path, tmp_config, monkeypatch):
+    """The live path holds a database at every step of the swap."""
+    db_path, embed = _run_empty_embed(tmp_path, tmp_config, monkeypatch)
+    removed, replaced = [], []
+    real_unlink, real_replace = os.unlink, os.replace
+
+    def spy_unlink(path, *args, **kwargs):
+        removed.append(Path(path))
+        real_unlink(path, *args, **kwargs)
+
+    def spy_replace(src, dst, *args, **kwargs):
+        replaced.append((Path(dst), Path(src).exists(), Path(dst).exists()))
+        real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", spy_unlink)
+    monkeypatch.setattr(os, "remove", spy_unlink)
+    monkeypatch.setattr(os, "replace", spy_replace)
+
+    embed()
+
+    assert db_path not in removed
+    assert replaced == [(db_path, True, True)]
+    assert "chunks" in _tables(db_path)
+    assert "old_marker" not in _tables(db_path)
+
+
+def test_rebuild_keeps_live_db_when_swap_is_refused(tmp_path, tmp_config, monkeypatch):
+    """A locked live DB (Windows) is left intact and the new one is kept aside."""
+    db_path, embed = _run_empty_embed(tmp_path, tmp_config, monkeypatch)
+
+    def refuse(src, dst, *args, **kwargs):
+        raise PermissionError("file in use")
+
+    monkeypatch.setattr(os, "replace", refuse)
+
+    with pytest.raises(SystemExit):
+        embed()
+
+    assert "old_marker" in _tables(db_path)
+    assert db_path.with_suffix(".db.tmp").exists()
