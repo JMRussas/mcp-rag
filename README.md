@@ -43,14 +43,6 @@ python pipeline.py rebuild
 claude mcp add my-project-rag -s user -- python /path/to/mcp-rag/server.py
 ```
 
-Or use Docker (set `ollama.host` to `http://ollama:11434` in your config.json):
-
-```bash
-cp config.example.json config.json
-# Edit config.json: set repo paths and ollama.host to http://ollama:11434
-docker compose up --build
-```
-
 ## Architecture
 
 ```
@@ -78,9 +70,10 @@ Source Files          Pipeline                       MCP Server
 ## Key Design Decisions
 
 - **Config-driven tool identity.** MCP tool names and descriptions come from `config.json`, not code. The same server binary serves any project without modification.
-- **Hybrid search.** Semantic similarity for "find code that does X" + three-tier keyword fallback for "show me class Y". Both available as separate MCP tools.
+- **Two tools, not one blended query.** The search tool answers "find code that does X" and the lookup tool answers "show me class Y" (exact type name, then partial match, then FTS5).
+- **Opt-in ranking stages for search.** By default the search tool ranks by cosine similarity only. With `search.hybrid`, it also runs an FTS5 BM25 query (the whole query matched as a phrase) and merges both rankings with reciprocal rank fusion. With `reranker.enabled`, a cross-encoder reorders the candidates: up to `search.retrieval_depth` of them in hybrid mode, otherwise the `top_k` results. Neither setting changes the lookup tool.
 - **Pluggable chunker registry.** Language-specific parsers (Python AST, C# brace-depth tracking) self-register at import time. Adding a new language is one file.
-- **Atomic rebuilds.** Pipeline writes to a temp DB then swaps, so the MCP server stays running during re-indexing.
+- **Atomic rebuilds.** The pipeline builds a temp DB and swaps it over the live one with `os.replace`, so the live path never holds a missing or partial database. A running server keeps serving its loaded index until restarted. Windows cannot replace an open database: stop the server first, or the new index is left at `data/rag.db.tmp` and the command exits with an error.
 - **Zero-copy embeddings.** Stored as binary blobs in SQLite, loaded once into a numpy array. No JSON serialization overhead at query time.
 
 ## Built-in Chunkers
@@ -187,6 +180,11 @@ python pipeline.py chunk     # Run chunkers → data/chunks.jsonl
 python pipeline.py embed     # Generate embeddings → data/rag.db
 python pipeline.py rebuild   # All three steps in sequence
 python pipeline.py stats     # Print database statistics
+python pipeline.py verify    # Check schema, embeddings, FTS5, and configured test queries
+python pipeline.py stale     # Compare git commits and file hashes; exit 1 if stale
+python pipeline.py freshness # Report index age, embedding model, and per-source status
+python pipeline.py ingest    # Embed queued entries (data/ingest.jsonl) and append new IDs
+python pipeline.py gotcha <chunk_id> "text"  # Attach a caution note (lost on rebuild)
 ```
 
 ## Project Structure
@@ -194,7 +192,9 @@ python pipeline.py stats     # Print database statistics
 ```
 mcp-rag/
 ├── server.py              MCP server — semantic search + keyword lookup
-├── pipeline.py            CLI pipeline — chunk, embed, rebuild, stats
+├── reranker.py            Optional cross-encoder reranking for search results
+├── pipeline.py            CLI pipeline — clone, chunk, embed, rebuild, stats,
+│                          verify, stale, freshness, ingest, gotcha
 ├── config.example.json    Configuration template
 ├── chunkers/
 │   ├── __init__.py        Chunker registry (register/lookup by name)
@@ -207,15 +207,12 @@ mcp-rag/
 ├── tests/                 Pytest suite
 ├── examples/              Ready-to-use configs (Python, C#, docs)
 ├── Dockerfile             Container build
-├── docker-compose.yml     One-command setup with Ollama
 └── .github/workflows/     CI (lint + test)
 ```
 
 ## Development
 
-Built as part of a local AI development infrastructure, extracted and open-sourced as a standalone tool. Development uses a structured review process — each commit addresses specific findings from code review passes (SQL injection safety, transaction correctness, logging hygiene). CI runs lint ([ruff](https://github.com/astral-sh/ruff)) and pytest on pushes and pull requests.
-
-See [commit history](https://github.com/JMRussas/mcp-rag/commits/main) for the review-driven development trail.
+Built as part of a local AI development infrastructure, extracted and open-sourced as a standalone tool. CI runs lint ([ruff](https://github.com/astral-sh/ruff)) and pytest on pushes and pull requests.
 
 ## Limitations
 

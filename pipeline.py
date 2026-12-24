@@ -15,7 +15,6 @@ import hashlib
 import json
 import logging
 import os
-import shutil
 import sqlite3
 import struct
 import subprocess
@@ -500,32 +499,45 @@ async def _embed_async(config: dict):
 
     conn.close()
 
-    # Swap temp file into place (handles Windows file locking)
-    final_path = tmp_path
-    swapped = False
-    if db_path.exists():
-        try:
-            db_path.unlink()
-        except PermissionError:
-            # Windows: MCP server may hold the old DB open
-            try:
-                shutil.copy2(str(tmp_path), str(db_path))
-                tmp_path.unlink()
-                swapped = True
-                final_path = db_path
-                log.info("[embed] Swapped DB via copy (server had old file open)")
-            except PermissionError:
-                log.warning(f"[embed] Could not replace {db_path}")
-                log.warning(f"[embed] New DB is at: {tmp_path}")
-                log.warning("[embed] Restart the MCP server, then rename .db.tmp -> .db")
-                swapped = True
-    if not swapped:
-        os.rename(str(tmp_path), str(db_path))
-        final_path = db_path
+    try:
+        _swap_database(tmp_path, db_path)
+    except PermissionError:
+        # Windows will not replace a file that another process holds open.
+        log.error(f"[embed] Could not replace {db_path} (is the MCP server running?)")
+        log.error(f"[embed] The old database is unchanged. New database is at: {tmp_path}")
+        log.error("[embed] Stop the MCP server, then rename .db.tmp -> .db")
+        sys.exit(1)
 
     elapsed = time.time() - start_time
     log.info(f"[embed] Done in {elapsed:.1f}s -- {completed} embedded, {errors} errors")
-    log.info(f"[embed] Database: {final_path} ({final_path.stat().st_size / 1024 / 1024:.1f} MB)")
+    log.info(f"[embed] Database: {db_path} ({db_path.stat().st_size / 1024 / 1024:.1f} MB)")
+
+
+def _swap_database(tmp_path: Path, db_path: Path):
+    """Atomically replace the live database with the freshly built one.
+
+    The live path is never unlinked: it holds either the old database or the
+    new one. Raises PermissionError if the old file cannot be replaced.
+    """
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+    journal_path = Path(f"{db_path}-journal")
+
+    # SQLite pairs these files with a database by name, so leftovers from the old
+    # one would be replayed onto the new one. Fold them into the old database first.
+    if db_path.exists() and (wal_path.exists() or journal_path.exists()):
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.DatabaseError as e:
+            log.warning(f"[embed] Could not recover old database before swap: {e}")
+        finally:
+            conn.close()
+
+    wal_path.unlink(missing_ok=True)
+    shm_path.unlink(missing_ok=True)
+    os.replace(tmp_path, db_path)
 
 
 def _create_schema(conn: sqlite3.Connection):
